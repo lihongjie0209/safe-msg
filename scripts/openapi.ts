@@ -143,10 +143,47 @@ paths["/v1/pairings"].post.parameters.push({
 route(
   "/v1/pairings/{id}",
   ["GET"],
-  "Poll with pairing token; expires in 60s",
+  "Poll with pairing token; APPROVED includes the public Owner-signed authorization",
   undefined,
   true,
 );
+paths["/v1/pairings/{id}"].get.responses["200"] = {
+  description:
+    "Unexpired pairing status. Only APPROVED includes the complete public Owner-signed authorization; the token and its hash are never returned. Polling does not renew the original 60-second session. A stale authorization version is still returned; completion retains its existing conflict checks.",
+  content: {
+    "application/json": {
+      schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "status", "expires_at"],
+        properties: {
+          id: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,80}$" },
+          status: { type: "string" },
+          expires_at: {
+            type: "integer",
+            description: "Original pairing expiry, UTC Unix seconds",
+          },
+          forwarding_policy: ref("ForwardingPolicy"),
+          forwarding_policy_digest: {
+            type: "string",
+            pattern: "^[A-Za-z0-9_-]{43}$",
+          },
+          authorization: ref("Authorization"),
+        },
+        allOf: [
+          {
+            if: {
+              properties: { status: { const: "APPROVED" } },
+              required: ["status"],
+            },
+            then: { required: ["authorization"] },
+            else: { not: { required: ["authorization"] } },
+          },
+        ],
+      },
+    },
+  },
+};
 route(
   "/v1/pairings/{id}/complete",
   ["POST"],
