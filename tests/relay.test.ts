@@ -161,6 +161,16 @@ describe("secure relay", () => {
         )
       ).status,
     ).toBe(200);
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, "/v1/channels/sms/permissions", "DELETE", {}),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (await relayFetch(await signed(owner, "/v1/channels/sms"))).status,
+    ).toBe(200);
     const t = Math.floor(Date.now() / 1000);
     const recipient = {
       device_id: "owner",

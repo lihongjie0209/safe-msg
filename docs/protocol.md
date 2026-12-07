@@ -84,6 +84,6 @@ created 必须在服务端当前时间 ±30 秒以内；expires 不早于当前�
 
 先经签名 POST `/v1/events/tickets` 获取 30 秒单次 ticket。浏览器连接 `wss://safe-message.lihongjie.cn/v1/events/ws?workspace_id=primary&ticket=...`，可附 `channels=a,b` 过滤通道；未指定表示全部已授权通道。最多 3 个连接 / 设备，最多 3 张未过期票据。不要将连接 URL 写到客户端日志，反向代理也应禁记 query。
 
-连接通过 `acceptWebSocket` 和 Attachment 保存身份及通道，无后台保活循环。每次推送重新检查 ACTIVE 和当前通道权限，休眠恢复后同样检查。协议是服务端单向推送；客户端数据帧会收到 server.error，不支持数据帧内鉴权或发布消息。业务无需应用层高频心跳。
+连接通过 `acceptWebSocket` 和 Attachment 保存身份及通道，无后台保活循环。每次推送重新检查 ACTIVE 和当前通道权限，休眠恢复后同样检查。协议是服务端单向推送；客户端数据帧会收到 server.error 并关闭连接，不支持数据帧内鉴权或发布消息。业务无需应用层高频心跳。
 
 事件 JSON 为 `{type,...元数据}`：message.available / message.expired（message_id、channel_id）；device.revoked（device_id，随后关闭）；channel.updated（channel_id）；authorization.updated（authorization_version）；server.error（code）。无业务明文、完整密文或密钥封装。事件可能重复或错过，连接恢复后必须 HTTPS 补拉未 ACK 消息，不能依赖通知作为可靠存储。

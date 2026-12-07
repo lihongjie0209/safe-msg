@@ -196,6 +196,8 @@ export class Workspace extends DurableObject<Env> {
     return row ? JSON.parse(row.data) : undefined;
   }
   audit(event: string, device = "") {
+    if (["signature.failed", "replay.blocked", "rate_limited"].includes(event))
+      this.metric("security." + event);
     this.sql(
       "INSERT INTO audit_events(created_at,device_id,event) VALUES(?,?,?)",
       now(),
@@ -230,8 +232,10 @@ export class Workspace extends DurableObject<Env> {
     const m = si.match(
       /^sig1=(\([^)]*\);created=(\d+);expires=(\d+);nonce="([A-Za-z0-9_-]{16,128})";keyid="([A-Za-z0-9_-]{1,80})";alg="ed25519")$/,
     );
-    if (!m || !m[1].startsWith(components + ";"))
+    if (!m || !m[1].startsWith(components + ";")) {
+      this.audit("signature.failed", d.id);
       fail(401, "SIGNATURE_INVALID");
+    }
     const t = now(),
       created = Number(m[2]),
       expires = Number(m[3]);
@@ -673,8 +677,15 @@ export class Workspace extends DurableObject<Env> {
         });
         for (const s of this.ctx.getWebSockets()) {
           if (s.deserializeAttachment()?.device_id === id) {
-            s.send(JSON.stringify({ type: "device.revoked", device_id: id }));
-            s.close(1008, "Revoked");
+            try {
+              s.send(JSON.stringify({ type: "device.revoked", device_id: id }));
+            } catch {
+              /* A disconnected device must not interrupt revocation of other sockets. */
+            } finally {
+              try {
+                s.close(1008, "Revoked");
+              } catch {}
+            }
           }
         }
         this.broadcast("authorization.updated", {
@@ -739,8 +750,9 @@ export class Workspace extends DurableObject<Env> {
     }
     if (
       parts[2] === "channels" &&
-      parts.length <= 5 &&
-      !p.endsWith("/messages")
+      (parts.length === 3 ||
+        parts.length === 4 ||
+        (parts.length === 5 && parts[4] === "permissions" && method === "PUT"))
     ) {
       this.permit(d, "channel:manage");
       if (method === "GET") {
@@ -948,7 +960,7 @@ export class Workspace extends DurableObject<Env> {
               "SELECT count(*) AS n FROM messages WHERE channel_id=? AND expires_at>?",
               id,
               now(),
-            )[0].n >= c.max_pending
+            )[0].n >= currentChannel.max_pending
           )
             fail(429, "MESSAGE_QUOTA");
           const targets = new Set<string>();
@@ -1009,7 +1021,11 @@ export class Workspace extends DurableObject<Env> {
       }
       if (method === "GET") return this.pull(d, id, u);
     }
-    if (parts[2] === "messages" && id) {
+    if (
+      parts[2] === "messages" &&
+      id &&
+      (parts.length === 4 || (parts.length === 5 && parts[4] === "ack"))
+    ) {
       const row = this.sql(
         "SELECT m.* FROM messages m JOIN deliveries d ON m.id=d.message_id WHERE m.id=? AND d.device_id=?",
         id,
@@ -1221,6 +1237,7 @@ export class Workspace extends DurableObject<Env> {
     socket.send(
       JSON.stringify({ type: "server.error", code: "SERVER_PUSH_ONLY" }),
     );
+    socket.close(1008, "Server push only");
   }
   webSocketClose(socket: WebSocket, code: number) {
     socket.close(code);
@@ -1256,33 +1273,39 @@ export class Workspace extends DurableObject<Env> {
     else await this.ctx.storage.deleteAlarm();
   }
   async alarm() {
-    const t = now();
-    for (const m of this.sql(
-      "SELECT id,channel_id FROM messages WHERE expires_at<=?",
-      t,
-    )) {
-      this.broadcast(
-        "message.expired",
-        { message_id: m.id, channel_id: m.channel_id },
-        m.channel_id,
+    this.metric("alarms.executions");
+    try {
+      const t = now();
+      for (const m of this.sql(
+        "SELECT id,channel_id FROM messages WHERE expires_at<=?",
+        t,
+      )) {
+        this.broadcast(
+          "message.expired",
+          { message_id: m.id, channel_id: m.channel_id },
+          m.channel_id,
+        );
+        this.deleteMessage(m.id);
+        this.metric("messages.expired");
+      }
+      for (const table of [
+        "nonces",
+        "pairing_sessions",
+        "connection_tickets",
+        "message_ids",
+        "rate_limits",
+        "ack_receipts",
+      ])
+        this.sql(`DELETE FROM ${table} WHERE expires_at<=?`, t);
+      this.sql(
+        "DELETE FROM audit_events WHERE created_at<=?",
+        t - (this.ws()?.audit_days ?? 7) * 86400,
       );
-      this.deleteMessage(m.id);
-      this.metric("messages.expired");
+      await this.schedule();
+    } catch (error) {
+      this.metric("alarms.failures");
+      throw error;
     }
-    for (const table of [
-      "nonces",
-      "pairing_sessions",
-      "connection_tickets",
-      "message_ids",
-      "rate_limits",
-      "ack_receipts",
-    ])
-      this.sql(`DELETE FROM ${table} WHERE expires_at<=?`, t);
-    this.sql(
-      "DELETE FROM audit_events WHERE created_at<=?",
-      t - (this.ws()?.audit_days ?? 7) * 86400,
-    );
-    await this.schedule();
   }
 }
 
