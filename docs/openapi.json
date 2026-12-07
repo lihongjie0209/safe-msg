@@ -979,7 +979,7 @@
     },
     "/v1/pairings/{id}": {
       "get": {
-        "summary": "Poll with pairing token; expires in 60s",
+        "summary": "Poll with pairing token; APPROVED includes the public Owner-signed authorization",
         "operationId": "get_v1_pairings__id_",
         "parameters": [
           {
@@ -1006,7 +1006,69 @@
         ],
         "responses": {
           "200": {
-            "description": "Success; messages are filtered to the authenticated recipient."
+            "description": "Unexpired pairing status. Only APPROVED includes the complete public Owner-signed authorization; the token and its hash are never returned. Polling does not renew the original 60-second session. A stale authorization version is still returned; completion retains its existing conflict checks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "status",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_-]{1,80}$"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "integer",
+                      "description": "Original pairing expiry, UTC Unix seconds"
+                    },
+                    "forwarding_policy": {
+                      "$ref": "#/components/schemas/ForwardingPolicy"
+                    },
+                    "forwarding_policy_digest": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-]{43}$"
+                    },
+                    "authorization": {
+                      "$ref": "#/components/schemas/Authorization"
+                    }
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": {
+                          "status": {
+                            "const": "APPROVED"
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ]
+                      },
+                      "then": {
+                        "required": [
+                          "authorization"
+                        ]
+                      },
+                      "else": {
+                        "not": {
+                          "required": [
+                            "authorization"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "201": {
             "description": "Created (initialization and pairing)"

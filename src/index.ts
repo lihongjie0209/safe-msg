@@ -439,15 +439,21 @@ export class Workspace extends DurableObject<Env> {
             pair.token_hash
           )
             fail(401, "PAIRING_DENIED");
-          if (method === "GET")
+          if (method === "GET") {
+            // Hash verification yields: re-read so expiry/deletion during it cannot expose a stale session.
+            const current = this.get("pairing_sessions", id);
+            if (!current || current.expires_at <= now()) fail(404, "NOT_FOUND");
             output = {
               id,
-              status: pair.status,
-              expires_at: pair.expires_at,
-              forwarding_policy: pair.forwarding_policy,
-              forwarding_policy_digest: pair.forwarding_policy_digest,
+              status: current.status,
+              expires_at: current.expires_at,
+              forwarding_policy: current.forwarding_policy,
+              forwarding_policy_digest: current.forwarding_policy_digest,
+              ...(current.status === "APPROVED"
+                ? { authorization: current.authorization }
+                : {}),
             };
-          else {
+          } else {
             if (
               pair.status !== "APPROVED" ||
               !(await verify(

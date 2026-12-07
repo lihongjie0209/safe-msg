@@ -12,6 +12,7 @@ import {
   components,
   hash,
   signatureBase,
+  verify,
 } from "../src/security/crypto";
 const relayFetch: typeof SELF.fetch = async (...args: any[]) => {
   const response = await SELF.fetch(args[0], args[1]);
@@ -98,6 +99,70 @@ async function bootstrap(owner: Awaited<ReturnType<typeof identity>>) {
       }),
     }),
   });
+}
+async function pendingPair(
+  owner: Awaited<ReturnType<typeof identity>>,
+  candidate: Awaited<ReturnType<typeof identity>>,
+  version = 2,
+) {
+  const challenge = bytes(32);
+  const created = await relayFetch(origin + "/v1/pairings", {
+    method: "POST",
+    headers: { "x-workspace-id": "primary" },
+    body: JSON.stringify({
+      device: candidate.device,
+      challenge,
+      proof: await candidate.sign({
+        action: "pair",
+        workspace_id: "primary",
+        device: candidate.device,
+        challenge,
+      }),
+    }),
+  });
+  expect(created.status).toBe(201);
+  const pair = (await created.json()) as any;
+  const unsigned = {
+    version,
+    workspace_id: "primary",
+    device_id: candidate.device.id,
+    signing_key: candidate.device.signing_key,
+    encryption_key: candidate.device.encryption_key,
+    key_id: candidate.device.key_id,
+    permissions: ["device:read", "message:consume", "message:ack"],
+    channels: { sms: ["message:consume", "message:ack"] },
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+  };
+  const authorization = { ...unsigned, signature: await owner.sign(unsigned) };
+  const poll = (token: string | undefined = pair.pairing_token) =>
+    relayFetch(origin + `/v1/pairings/${pair.id}`, {
+      headers: {
+        "x-workspace-id": "primary",
+        ...(token === undefined ? {} : { "x-pairing-token": token }),
+      },
+    });
+  const approve = () =>
+    signed(owner, `/v1/pairings/${pair.id}/approve`, "POST", {
+      authorization,
+    }).then((request) => relayFetch(request));
+  const complete = async (received = authorization) =>
+    relayFetch(origin + `/v1/pairings/${pair.id}/complete`, {
+      method: "POST",
+      headers: {
+        "x-workspace-id": "primary",
+        "x-pairing-token": pair.pairing_token,
+      },
+      body: JSON.stringify({
+        proof: await candidate.sign({
+          action: "complete",
+          workspace_id: "primary",
+          pairing_id: pair.id,
+          challenge,
+          authorization: received,
+        }),
+      }),
+    });
+  return { pair, authorization, poll, approve, complete };
 }
 describe("secure relay", () => {
   beforeEach(async () => {
@@ -344,6 +409,23 @@ describe("secure relay", () => {
         )
       ).status,
     ).toBe(200);
+    const approvedStatus = await relayFetch(
+      origin + `/v1/pairings/${pair.id}`,
+      {
+        headers: {
+          "x-workspace-id": "primary",
+          "x-pairing-token": pair.pairing_token,
+        },
+      },
+    );
+    expect(await approvedStatus.json()).toEqual({
+      id: pair.id,
+      status: "APPROVED",
+      expires_at: pair.expires_at,
+      forwarding_policy,
+      forwarding_policy_digest: unsigned.forwarding_policy_digest,
+      authorization,
+    });
     const complete = () =>
       relayFetch(origin + `/v1/pairings/${pair.id}/complete`, {
         method: "POST",
@@ -491,6 +573,161 @@ describe("secure relay", () => {
       ).status,
     ).toBe(401);
     ws.webSocket!.close();
+  });
+  it("returns approved public authorization only to the matching pairing-token holder and completes without a second QR", async () => {
+    const owner = await identity("owner"),
+      candidate = await identity("polling-consumer");
+    await bootstrap(owner);
+    const pending = await pendingPair(owner, candidate);
+    const before = await (await pending.poll()).json();
+    expect(before).toEqual({
+      id: pending.pair.id,
+      status: "PENDING",
+      expires_at: pending.pair.expires_at,
+    });
+    const wrongWorkspace = await relayFetch(
+      origin + `/v1/pairings/${pending.pair.id}`,
+      {
+        headers: {
+          "x-workspace-id": "another-workspace",
+          "x-pairing-token": pending.pair.pairing_token,
+        },
+      },
+    );
+    expect(wrongWorkspace.status).toBe(404);
+    const other = await pendingPair(owner, await identity("other-consumer"));
+    for (const token of ["", bytes(32), other.pair.pairing_token]) {
+      const denied = await pending.poll(token);
+      expect(denied.status).toBe(401);
+      expect(await denied.json()).toMatchObject({
+        error: { code: "PAIRING_DENIED" },
+      });
+    }
+    expect((await pending.approve()).status).toBe(200);
+    for (const headers of [
+      { "x-workspace-id": "primary" },
+      {
+        "x-workspace-id": "primary",
+        "x-pairing-token": other.pair.pairing_token,
+      },
+    ]) {
+      const denied = await relayFetch(
+        origin + `/v1/pairings/${pending.pair.id}`,
+        { headers },
+      );
+      expect(denied.status).toBe(401);
+      expect(Object.keys(await denied.json())).toEqual(["error"]);
+    }
+    for (let i = 0; i < 2; i++) {
+      const response = await pending.poll();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const snapshot = (await response.json()) as any;
+      expect(snapshot).toEqual({
+        id: pending.pair.id,
+        status: "APPROVED",
+        expires_at: pending.pair.expires_at,
+        authorization: pending.authorization,
+      });
+      const { signature, ...unsigned } = snapshot.authorization;
+      expect(
+        await verify(
+          owner.device.signing_key,
+          signature,
+          canonicalize(unsigned),
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(snapshot)).not.toContain(
+        pending.pair.pairing_token,
+      );
+      expect(snapshot).not.toHaveProperty("token_hash");
+      expect(snapshot).not.toHaveProperty("device");
+      if (i === 1)
+        expect((await pending.complete(snapshot.authorization)).status).toBe(
+          200,
+        );
+    }
+    expect((await pending.poll()).status).toBe(404);
+    expect((await pending.complete()).status).toBe(404);
+    const revoke = {
+      action: "revoke",
+      workspace_id: "primary",
+      device_id: candidate.device.id,
+      version: 3,
+    };
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, `/v1/devices/${candidate.device.id}`, "DELETE", {
+            signature: await owner.sign(revoke),
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect((await pending.poll()).status).toBe(404);
+    expect((await pending.complete()).status).toBe(404);
+  });
+  it("does not expose an approved authorization or permit completion after the original pairing expiry", async () => {
+    const owner = await identity("owner");
+    await bootstrap(owner);
+    const pending = await pendingPair(
+      owner,
+      await identity("expired-consumer"),
+    );
+    expect((await pending.approve()).status).toBe(200);
+    await runInDurableObject(
+      env.WORKSPACES.get(env.WORKSPACES.idFromName("primary")),
+      async (_instance, state) => {
+        const row = state.storage.sql
+          .exec<{ data: string }>(
+            "SELECT data FROM pairing_sessions WHERE id=?",
+            pending.pair.id,
+          )
+          .one();
+        const data = JSON.parse(row.data);
+        data.expires_at = 0;
+        state.storage.sql.exec(
+          "UPDATE pairing_sessions SET expires_at=0,data=? WHERE id=?",
+          JSON.stringify(data),
+          pending.pair.id,
+        );
+      },
+    );
+    for (const token of [pending.pair.pairing_token, ""]) {
+      const expired = await pending.poll(token);
+      expect(expired.status).toBe(404);
+      expect(await expired.json()).toMatchObject({
+        error: { code: "NOT_FOUND" },
+      });
+    }
+    expect((await pending.complete()).status).toBe(404);
+  });
+  it("returns the original approved record during authorization-version competition while completion remains a conflict", async () => {
+    const owner = await identity("owner");
+    await bootstrap(owner);
+    const earlier = await pendingPair(
+      owner,
+      await identity("earlier-consumer"),
+    );
+    expect((await earlier.approve()).status).toBe(200);
+    const later = await pendingPair(owner, await identity("later-consumer"), 3);
+    expect((await later.approve()).status).toBe(200);
+    const snapshot = (await (await earlier.poll()).json()) as any;
+    expect(snapshot.authorization).toEqual(earlier.authorization);
+    expect(snapshot.expires_at).toBe(earlier.pair.expires_at);
+    const conflict = await earlier.complete(snapshot.authorization);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "AUTHORIZATION_STALE" },
+    });
+    expect((await earlier.poll()).status).toBe(200);
+    expect(
+      (
+        await later.complete(
+          ((await (await later.poll()).json()) as any).authorization,
+        )
+      ).status,
+    ).toBe(200);
   });
   it.each([
     { otherLive: 18, expectedStatus: 200 },

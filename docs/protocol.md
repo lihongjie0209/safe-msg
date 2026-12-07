@@ -51,8 +51,12 @@ created 必须在服务端当前时间 ±30 秒以内；expires 不早于当前�
 4. 所有者通过二维码或独立可信渠道核验候选公钥、challenge 和规则摘要。不要只相信服务器返回的身份。扫码后可用 `X-Pairing-Token` + `X-Workspace-ID` 查询状态。
 5. 所有者创建授权记录，version 为当前 Workspace 版本 +1，expires_at 最多未来 7 天，签名覆盖除 signature 外的完整 JCS。字段：version、workspace_id、device_id、signing_key、encryption_key、key_id、permissions、channels、expires_at，以及可选 forwarding_policy_digest。channels 是通道 ID 到权限列表的映射；全局 permissions 和通道 permissions **必须同时**包含所用权限。Owner 固有管理权限不依赖普通授权。普通设备所有权限默认拒绝。
 6. 所有者签名 HTTPS `POST /v1/pairings/{id}/approve` 提交 `{authorization}`，服务端验证签名公钥为原始 Owner。配对规则摘要必须与授权摘要一致。
-7. 候选设备在 60 秒内向 `/complete` 提交 proof，签名 JCS `{action:"complete",workspace_id,pairing_id,challenge,authorization}`，并携带 pairing_token。只有最新的授权版本才能激活；并发其他授权推进版本后应重建配对。
+7. 候选设备可携带 `X-Workspace-ID` 与 `X-Pairing-Token` 轮询 `GET /v1/pairings/{id}`。返回保留原来的 id、status、expires_at 及可选规则字段；仅 `APPROVED` 状态额外包含完整 `authorization`（含 Owner signature），`PENDING` 不含该字段。候选设备独立验证已固定 Owner 公钥、候选身份和规则绑定、授权有效期及已知最大版本后，可直接计算持钥证明，无需手工回传第二张二维码。候选设备在原始 60 秒内向 `/complete` 提交 proof，签名 JCS `{action:"complete",workspace_id,pairing_id,challenge,authorization}`，并携带 pairing_token。只有最新的授权版本才能激活；并发其他授权推进版本后应重建配对。
 8. 激活后配对会话删除，pairing_token 立即失效；再次 complete 返回 404。
+
+状态查询不返回 pairing_token、token_hash 或任何私钥；authorization 内只有原有公钥、权限、期限、规则摘要和 Owner 签名。旧客户端可以忽略新增字段，手工授权 JSON / 回传二维码路径仍可用。查询和 approve 都不会延长配对的原始 expires_at：未过期会话缺失/错误令牌仍为 401 PAIRING_DENIED；会话过期、已完成删除或不存在仍为 404 NOT_FOUND。已完成的设备随后被撤销，不会恢复旧配对会话；原令牌仍不能查询或完成。
+
+若其他 Owner 批准/撤销已推进全局授权版本，状态查询仍可返回原本 APPROVED 的公有授权，complete 仍按原规则返回 409 AUTHORIZATION_STALE；客户端应重建配对，不能修改签名授权中的 version。状态查询不承诺授权仍是最新版本，也不代替客户端的 Owner 验签或有效期检查。Publisher 的权限和原始 Owner 签发权不变：仅有发布权限的手机不能批准候选或自行签发授权。本扩展不解析已激活 Consumer 的 binding QR，也不解析业务端到端加密的 binding ACK JSON。
 
 `GET /v1/devices` 返回设备、其公钥和签名授权历史。授权更新 / 续期通过 `PUT /v1/channels/{id}/permissions` 提交 `{authorization,forwarding_policy?}`，签名覆盖新版本、密钥、权限、有效期及规则摘要。它替换目标设备**完整**授权，包含所有通道权限，不能当作单通道增量。服务端不允许未签名权限或加密公钥更改。普通授权最长 7 天，到期后默认拒绝。PATCH 设备可提交 status=ACTIVE / SUSPENDED，状态变化时还需要 Owner 签名 `{action:"resume"或"suspend",workspace_id,device_id,version:当前版本+1}`。暂停关闭连接并保留尚未过期的待消费消息；恢复后原授权仍须有效。v1 未提供密钥轮换 / Owner 交接 API，需用新设备配对及撤销旧设备。
 
