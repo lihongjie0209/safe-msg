@@ -492,6 +492,153 @@ describe("secure relay", () => {
     ).toBe(401);
     ws.webSocket!.close();
   });
+  it.each([
+    { otherLive: 18, expectedStatus: 200 },
+    { otherLive: 19, expectedStatus: 429 },
+  ])(
+    "counts live and suspended devices but not revoked history ($otherLive other live devices)",
+    async ({ otherLive, expectedStatus }) => {
+      const owner = await identity("owner"),
+        candidate = await identity("replacement");
+      expect((await bootstrap(owner)).status).toBe(201);
+      const stub = env.WORKSPACES.get(env.WORKSPACES.idFromName("primary"));
+      await runInDurableObject(stub, async (_instance, state) => {
+        for (let i = 0; i < otherLive; i++)
+          state.storage.sql.exec(
+            "INSERT INTO devices VALUES(?,?)",
+            "live-" + i,
+            JSON.stringify({
+              ...candidate.device,
+              id: "live-" + i,
+              status: i === 0 ? "SUSPENDED" : "ACTIVE",
+            }),
+          );
+        for (let i = 0; i < 25; i++)
+          state.storage.sql.exec(
+            "INSERT INTO devices VALUES(?,?)",
+            "revoked-" + i,
+            JSON.stringify({
+              ...candidate.device,
+              id: "revoked-" + i,
+              status: "REVOKED",
+            }),
+          );
+        state.storage.sql.exec(
+          "INSERT INTO device_keys VALUES(?,?,?)",
+          "revoked-0",
+          "key1",
+          JSON.stringify(candidate.device),
+        );
+        state.storage.sql.exec(
+          "INSERT INTO device_authorizations VALUES(?,?)",
+          1,
+          JSON.stringify({ action: "revoke", device_id: "revoked-0" }),
+        );
+        state.storage.sql.exec(
+          "INSERT INTO audit_events(created_at,device_id,event) VALUES(?,?,?)",
+          Math.floor(Date.now() / 1000),
+          "revoked-0",
+          "device.revoked",
+        );
+      });
+      const challenge = bytes(32);
+      const requestPair = async (device: typeof candidate.device) =>
+        relayFetch(origin + "/v1/pairings", {
+          method: "POST",
+          headers: { "x-workspace-id": "primary" },
+          body: JSON.stringify({
+            device,
+            challenge,
+            proof: await candidate.sign({
+              action: "pair",
+              workspace_id: "primary",
+              device,
+              challenge,
+            }),
+          }),
+        });
+      const pairing = await requestPair(candidate.device);
+      expect(pairing.status).toBe(201);
+      const pair = (await pairing.json()) as any;
+      const unsigned = {
+        version: 2,
+        workspace_id: "primary",
+        device_id: candidate.device.id,
+        key_id: candidate.device.key_id,
+        signing_key: candidate.device.signing_key,
+        encryption_key: candidate.device.encryption_key,
+        permissions: [],
+        channels: {},
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      };
+      const authorization = {
+        ...unsigned,
+        signature: await owner.sign(unsigned),
+      };
+      expect(
+        (
+          await relayFetch(
+            await signed(owner, `/v1/pairings/${pair.id}/approve`, "POST", {
+              authorization,
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      const complete = await relayFetch(
+        origin + `/v1/pairings/${pair.id}/complete`,
+        {
+          method: "POST",
+          headers: {
+            "x-workspace-id": "primary",
+            "x-pairing-token": pair.pairing_token,
+          },
+          body: JSON.stringify({
+            proof: await candidate.sign({
+              action: "complete",
+              workspace_id: "primary",
+              pairing_id: pair.id,
+              challenge,
+              authorization,
+            }),
+          }),
+        },
+      );
+      expect(complete.status).toBe(expectedStatus);
+      if (expectedStatus === 429)
+        expect(await complete.json()).toMatchObject({
+          error: { code: "DEVICE_QUOTA" },
+        });
+      expect(
+        (await requestPair({ ...candidate.device, id: "revoked-0" })).status,
+      ).toBe(409);
+      await runInDurableObject(stub, async (_instance, state) => {
+        expect(
+          state.storage.sql
+            .exec(
+              "SELECT count(*) AS n FROM devices WHERE json_extract(data,'$.status')='REVOKED'",
+            )
+            .one().n,
+        ).toBe(25);
+        expect(
+          state.storage.sql
+            .exec("SELECT 1 FROM device_keys WHERE device_id=?", "revoked-0")
+            .toArray(),
+        ).toHaveLength(1);
+        expect(
+          state.storage.sql
+            .exec("SELECT 1 FROM device_authorizations WHERE version=1")
+            .toArray(),
+        ).toHaveLength(1);
+        expect(
+          state.storage.sql
+            .exec(
+              "SELECT 1 FROM audit_events WHERE device_id='revoked-0' AND event='device.revoked'",
+            )
+            .toArray(),
+        ).toHaveLength(1);
+      });
+    },
+  );
   it("measures a local 12-message publish/pull/ACK workload", async () => {
     const owner = await identity("benchmark");
     await bootstrap(owner);

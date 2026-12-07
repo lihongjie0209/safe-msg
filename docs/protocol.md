@@ -56,7 +56,7 @@ created 必须在服务端当前时间 ±30 秒以内；expires 不早于当前�
 
 `GET /v1/devices` 返回设备、其公钥和签名授权历史。授权更新 / 续期通过 `PUT /v1/channels/{id}/permissions` 提交 `{authorization,forwarding_policy?}`，签名覆盖新版本、密钥、权限、有效期及规则摘要。它替换目标设备**完整**授权，包含所有通道权限，不能当作单通道增量。服务端不允许未签名权限或加密公钥更改。普通授权最长 7 天，到期后默认拒绝。PATCH 设备可提交 status=ACTIVE / SUSPENDED，状态变化时还需要 Owner 签名 `{action:"resume"或"suspend",workspace_id,device_id,version:当前版本+1}`。暂停关闭连接并保留尚未过期的待消费消息；恢复后原授权仍须有效。v1 未提供密钥轮换 / Owner 交接 API，需用新设备配对及撤销旧设备。
 
-撤销：Owner 对 JCS `{action:"revoke",workspace_id,device_id,version:当前版本+1}` 签名，作为 DELETE `/v1/devices/{id}` 的 `{signature}` body。HTTPS 请求本身还需设备请求签名。不可撤销 Owner；删除 Workspace 用独立管理接口。撤销更新版本、清除待投递、清除票据、关闭现有连接。客户端必须持久化已知最大授权版本并独立验证所有者签名；授权版本只保证客户端拒绝**已知**回滚，无法防止服务器隐瞒未知的最新撤销。
+撤销：Owner 对 JCS `{action:"revoke",workspace_id,device_id,version:当前版本+1}` 签名，作为 DELETE `/v1/devices/{id}` 的 `{signature}` body。HTTPS 请求本身还需设备请求签名。不可撤销 Owner；删除 Workspace 用独立管理接口。撤销更新版本、清除待投递、清除票据、关闭现有连接。20 台设备限额按非 REVOKED 设备统计（包含 Owner、ACTIVE 和 SUSPENDED）；撤销后释放名额，但保留设备身份、公钥和授权记录，审计仍按配置期限保留。已撤销的设备 ID 永远不能重新配对，不删除记录来回收 ID。客户端必须持久化已知最大授权版本并独立验证所有者签名；授权版本只保证客户端拒绝**已知**回滚，无法防止服务器隐瞒未知的最新撤销。
 
 ## 端到端加密信封
 

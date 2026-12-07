@@ -476,7 +476,12 @@ export class Workspace extends DurableObject<Env> {
                 this.ws()?.authorization_version !== pair.authorization.version
               )
                 fail(409, "AUTHORIZATION_STALE");
-              if (this.sql("SELECT count(*) AS n FROM devices").at(0)!.n >= 20)
+              // Revoked identities remain as tombstones; only non-revoked devices use slots.
+              if (
+                this.sql(
+                  "SELECT count(*) AS n FROM devices WHERE json_extract(data, '$.status') IS NOT 'REVOKED'",
+                ).at(0)!.n >= 20
+              )
                 fail(429, "DEVICE_QUOTA");
               this.put("devices", pair.device.id, {
                 ...pair.device,
