@@ -1,0 +1,16 @@
+name = "secure-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "safe-message.lihongjie.cn", custom_domain = true }]
+[durable_objects]
+bindings = [{ name = "WORKSPACES", class_name = "Workspace" }, { name = "REGISTRY", class_name = "BootstrapRegistry" }]
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Workspace", "BootstrapRegistry"]
+[observability]
+enabled = false
+[[ratelimits]]
+name = "EDGE_LIMITER"
+namespace_id = "7819241"
+simple = { limit = 120, period = 60 }

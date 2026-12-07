@@ -1,0 +1,1 @@
+{"version":1,"kind":"sms","default_action":"deny","rules":[{"id":"dev-login","senders":["106123"],"sms_signatures":["开发平台"],"keywords_all":[],"keywords_any":["验证码","登录码"]}]}

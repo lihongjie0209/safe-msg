@@ -1,0 +1,1 @@
+{"id":"sms-code","name":"sms-code","ttl":120,"max_size":16384,"max_pending":100,"realtime":true,"enabled":true}

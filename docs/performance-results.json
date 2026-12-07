@@ -1,0 +1,31 @@
+{
+  "measured_at": "2026-12-07T13:18:29.838Z",
+  "environment": "Local Miniflare/workerd on WSL; no Cloudflare network or regional cold-start coverage",
+  "cold_workspace_initialization_ms": 457.31526899999994,
+  "operations": {
+    "publish": {
+      "samples": 15,
+      "p50_ms": 46.46928500000013,
+      "p95_ms": 87.96761200000014,
+      "max_ms": 87.96761200000014
+    },
+    "pull": {
+      "samples": 15,
+      "p50_ms": 35.06477899999982,
+      "p95_ms": 68.42861300000004,
+      "max_ms": 68.42861300000004
+    },
+    "ack": {
+      "samples": 15,
+      "p50_ms": 45.037473999999975,
+      "p95_ms": 86.1397350000002,
+      "max_ms": 86.1397350000002
+    },
+    "notification": {
+      "samples": 15,
+      "p50_ms": 50.115903000000344,
+      "p95_ms": 97.26099700000009,
+      "max_ms": 97.26099700000009
+    }
+  }
+}
