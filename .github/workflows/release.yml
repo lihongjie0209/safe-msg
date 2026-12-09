@@ -55,12 +55,11 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - name: Deploy Worker and configure runtime secret
-        run: node scripts/deploy.mjs
+      - name: Deploy Worker code (preserve existing runtime Secrets)
+        run: node_modules/.bin/wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          BOOTSTRAP_TOKEN: ${{ secrets.BOOTSTRAP_TOKEN }}
       - run: node scripts/smoke.mjs
       - name: Publish deployment release
         env:

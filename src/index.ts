@@ -2,6 +2,8 @@ import { Hono } from "hono";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import { schema } from "./storage/schema";
+import { schemaV2 } from "./storage/schema-v2";
+import { publishMetadata, pullMetadata } from "./observability/delivery-audit";
 import {
   b64,
   canonicalize,
@@ -175,6 +177,12 @@ export class Workspace extends DurableObject<Env> {
           .toArray().length
       )
         ctx.storage.sql.exec(schema);
+      if (
+        !ctx.storage.sql
+          .exec("SELECT 1 FROM migrations WHERE version=2")
+          .toArray().length
+      )
+        ctx.storage.sql.exec(schemaV2);
     });
   }
   sql(query: string, ...args: (string | number | null)[]) {
@@ -195,14 +203,15 @@ export class Workspace extends DurableObject<Env> {
     const row = this.sql("SELECT data FROM workspace")[0];
     return row ? JSON.parse(row.data) : undefined;
   }
-  audit(event: string, device = "") {
+  audit(event: string, device = "", metadata?: Record<string, unknown>) {
     if (["signature.failed", "replay.blocked", "rate_limited"].includes(event))
       this.metric("security." + event);
     this.sql(
-      "INSERT INTO audit_events(created_at,device_id,event) VALUES(?,?,?)",
+      "INSERT INTO audit_events(created_at,device_id,event,metadata) VALUES(?,?,?,?)",
       now(),
       device,
       event,
+      metadata === undefined ? null : JSON.stringify(metadata),
     );
   }
   limit(id: string, max = 60) {
@@ -570,6 +579,7 @@ export class Workspace extends DurableObject<Env> {
           "channel_permissions",
           "nonces",
           "ack_receipts",
+          "ack_audit_context",
           "message_ids",
         ])
           this.sql(`DELETE FROM ${table}`);
@@ -952,6 +962,7 @@ export class Workspace extends DurableObject<Env> {
           )[0];
           if (seen) {
             if (seen.digest !== digest) fail(409, "MESSAGE_CONFLICT");
+            this.audit("message.publish.duplicate", d.id, publishMetadata(e));
             return { message_id: e.message_id, duplicate: true };
           }
           const currentChannel = this.get("channels", id);
@@ -1017,7 +1028,7 @@ export class Workspace extends DurableObject<Env> {
               "PENDING",
             );
           }
-          this.audit("message.published", d.id);
+          this.audit("message.published", d.id, publishMetadata(e));
           this.metric("messages.published");
           // Notifications are scheduled after persistence using the storage output gate.
           if (c.realtime)
@@ -1054,6 +1065,17 @@ export class Workspace extends DurableObject<Env> {
           ).length
         ) {
           this.permit(d, "message:ack");
+          const receipt = this.sql(
+            "SELECT channel_id FROM ack_audit_context WHERE message_id=? AND device_id=?",
+            id,
+            d.id,
+          )[0];
+          this.audit("message.acknowledged", d.id, {
+            channel_id: receipt?.channel_id ?? null,
+            message_id: id,
+            duplicate: true,
+            ...(receipt?.channel_id == null ? { legacy_receipt: true } : {}),
+          });
           return { ok: true };
         }
         fail(404, "NOT_FOUND");
@@ -1065,18 +1087,36 @@ export class Workspace extends DurableObject<Env> {
       );
       if (method === "POST" && p.endsWith("/ack")) {
         this.ctx.storage.transactionSync(() => {
+          const duplicate =
+            this.sql(
+              "SELECT status FROM deliveries WHERE message_id=? AND device_id=?",
+              id,
+              d.id,
+            )[0].status === "ACKED";
           this.sql(
             "UPDATE deliveries SET status='ACKED' WHERE message_id=? AND device_id=?",
             id,
             d.id,
           );
           this.sql(
-            "INSERT OR REPLACE INTO ack_receipts VALUES(?,?,?)",
+            "INSERT OR REPLACE INTO ack_receipts(message_id,device_id,expires_at) VALUES(?,?,?)",
             id,
             d.id,
             row.expires_at + 300,
           );
+          this.sql(
+            "INSERT OR REPLACE INTO ack_audit_context VALUES(?,?,?,?)",
+            id,
+            d.id,
+            row.channel_id,
+            row.expires_at + 300,
+          );
           this.collect();
+          this.audit("message.acknowledged", d.id, {
+            channel_id: row.channel_id,
+            message_id: id,
+            duplicate,
+          });
           this.metric("deliveries.acked");
         });
         return { ok: true };
@@ -1095,6 +1135,9 @@ export class Workspace extends DurableObject<Env> {
           id,
           d.id,
         );
+        this.auditPull("message.fetched", d.id, row.channel_id, [
+          row as { id: string; data: string },
+        ]);
         return this.view(row, d.id);
       }
     }
@@ -1134,9 +1177,14 @@ export class Workspace extends DurableObject<Env> {
       this.permit(d, "audit:read");
       return {
         events: this.sql(
-          "SELECT * FROM audit_events WHERE id>? ORDER BY id LIMIT 100",
+          "SELECT id,created_at,device_id,event,metadata FROM audit_events WHERE id>? ORDER BY id LIMIT 100",
           Number(u.searchParams.get("cursor")) || 0,
-        ),
+        ).map((row) => {
+          const { metadata, ...event } = row;
+          return metadata === null
+            ? event
+            : { ...event, metadata: JSON.parse(metadata) };
+        }),
       };
     }
     fail(404, "NOT_FOUND");
@@ -1177,10 +1225,53 @@ export class Workspace extends DurableObject<Env> {
         row.id,
         d.id,
       );
+    if (rows.length)
+      this.auditPull(
+        "message.pulled",
+        d.id,
+        channel,
+        rows as { id: string; data: string }[],
+      );
+    else this.auditEmptyPull(d.id, channel);
     return {
       messages: rows.map((row) => this.view(row, d.id)),
       cursor: rows.at(-1)?.id ?? cursor,
     };
+  }
+  auditPull(
+    event: "message.pulled" | "message.fetched",
+    device: string,
+    channel: string,
+    rows: { id: string; data: string }[],
+  ) {
+    for (const metadata of pullMetadata(channel, rows))
+      this.audit(event, device, metadata);
+  }
+  auditEmptyPull(device: string, channel: string) {
+    const t = now(),
+      bucket = Math.floor(t / 60) * 60;
+    const metadata = {
+      channel_id: channel,
+      count: 0,
+      messages: [],
+      poll_count: 1,
+      bucket_start: bucket,
+      bucket_seconds: 60,
+      first_poll_at: t,
+      last_poll_at: t,
+    };
+    // First request inserts immediately. Later requests update that same bounded row, never sample/drop.
+    this.sql(
+      `INSERT INTO audit_events(created_at,device_id,event,metadata,bucket_key) VALUES(?,?,?,?,?)
+      ON CONFLICT(device_id,bucket_key) DO UPDATE SET metadata=json_set(audit_events.metadata,
+      '$.poll_count',MIN(json_extract(audit_events.metadata,'$.poll_count')+1,1000000000),'$.last_poll_at',?)`,
+      t,
+      device,
+      "message.pull.empty",
+      JSON.stringify(metadata),
+      channel + ":" + bucket,
+      t,
+    );
   }
   deleteMessage(id: string) {
     this.sql("DELETE FROM message_recipients WHERE message_id=?", id);
@@ -1270,6 +1361,7 @@ export class Workspace extends DurableObject<Env> {
       "message_ids",
       "rate_limits",
       "ack_receipts",
+      "ack_audit_context",
     ]) {
       const t = this.sql(`SELECT MIN(expires_at) AS t FROM ${table}`)[0]?.t;
       if (t != null) times.push(t);
@@ -1306,6 +1398,7 @@ export class Workspace extends DurableObject<Env> {
         "message_ids",
         "rate_limits",
         "ack_receipts",
+        "ack_audit_context",
       ])
         this.sql(`DELETE FROM ${table} WHERE expires_at<=?`, t);
       this.sql(
