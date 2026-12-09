@@ -347,6 +347,96 @@ paths["/v1/audit/events"].get.parameters.push({
   in: "query",
   schema: { type: "integer" },
 });
+// Delivery audit metadata is additive; historical v1 rows have no metadata.
+const auditId = {
+  type: "string",
+  pattern: "^[a-zA-Z0-9_-]{1,80}$",
+  maxLength: 80,
+};
+const auditTime = {
+  type: "integer",
+  minimum: 0,
+  maximum: Number.MAX_SAFE_INTEGER,
+};
+const object = (
+  properties: Record<string, unknown>,
+  required = Object.keys(properties),
+) => ({ type: "object", additionalProperties: false, properties, required });
+const messageTime = object({
+  message_id: auditId,
+  created_at: auditTime,
+  expires_at: auditTime,
+});
+const publishAudit = object({
+  channel_id: auditId,
+  message_id: auditId,
+  created_at: auditTime,
+  expires_at: auditTime,
+  recipient_ids: { type: "array", minItems: 1, maxItems: 10, items: auditId },
+});
+const pulledAudit = {
+  ...object(
+    {
+      channel_id: auditId,
+      count: { type: "integer", minimum: 1, maximum: 20 },
+      messages: {
+        type: "array",
+        minItems: 1,
+        maxItems: 20,
+        items: messageTime,
+      },
+      batch_id: { type: "string", format: "uuid" },
+      offset: { type: "integer", minimum: 0, maximum: 80 },
+      total_count: { type: "integer", minimum: 21, maximum: 100 },
+    },
+    ["channel_id", "count", "messages"],
+  ),
+  dependentRequired: {
+    batch_id: ["offset", "total_count"],
+    offset: ["batch_id", "total_count"],
+    total_count: ["batch_id", "offset"],
+  },
+};
+const emptyAudit = object({
+  channel_id: auditId,
+  count: { const: 0 },
+  messages: { type: "array", maxItems: 0 },
+  poll_count: { type: "integer", minimum: 1, maximum: 1000000000 },
+  bucket_start: auditTime,
+  bucket_seconds: { const: 60 },
+  first_poll_at: auditTime,
+  last_poll_at: auditTime,
+});
+const ackAudit = object(
+  {
+    channel_id: { anyOf: [auditId, { type: "null" }] },
+    message_id: auditId,
+    duplicate: { type: "boolean" },
+    legacy_receipt: { const: true },
+  },
+  ["channel_id", "message_id", "duplicate"],
+);
+const auditEvent = object(
+  {
+    id: { type: "integer", minimum: 1 },
+    created_at: auditTime,
+    device_id: { type: "string", maxLength: 80 },
+    event: { type: "string", maxLength: 64 },
+    metadata: { oneOf: [publishAudit, pulledAudit, emptyAudit, ackAudit] },
+  },
+  ["id", "created_at", "device_id", "event"],
+);
+paths["/v1/audit/events"].get.responses["200"] = {
+  description:
+    "At most 100 audit rows. metadata is present only for new delivery events; no historical backfill. Empty-pull rows update in place: re-read active buckets or rescan the window, rather than treating an incremental cursor as a complete poll history. Multi-row nonempty pulls use batch_id/offset/total_count and at most 20 message times per row. Requires existing audit:read; no new grant.",
+  content: {
+    "application/json": {
+      schema: object({
+        events: { type: "array", maxItems: 100, items: auditEvent },
+      }),
+    },
+  },
+};
 route(
   "/v1/metrics",
   ["GET"],

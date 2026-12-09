@@ -49,6 +49,7 @@ npm run client -- request GET /v1/devices
 - [加密、HTTP 签名、配对、WebSocket 协议](docs/protocol.md)
 - [短信匹配规则及 Android 接入](docs/android.md)
 - [部署、CI/CD、Secret、回滚与运维](docs/operations.md)
+- [脱敏投递审计 v2](docs/delivery-audit.md)
 - [安全测试与剩余风险](docs/security-report.md)
 - [性能实测及验收范围](docs/performance-report.md)
 
