@@ -124,3 +124,31 @@ it("applies AND conditions, OR rules, source allowlist and high-risk deny", () =
     }),
   ).toThrow();
 });
+
+it("verifies permanent authorization signatures without making envelopes permanent", async () => {
+  const keys = (await crypto.subtle.generateKey("Ed25519", true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const key = b64(await crypto.subtle.exportKey("raw", keys.publicKey));
+  const unsigned = { version: 3, expires_at: 0 };
+  const signature = b64(
+    await crypto.subtle.sign(
+      "Ed25519",
+      keys.privateKey,
+      new TextEncoder().encode(canonicalize(unsigned)),
+    ),
+  );
+  await expect(
+    verifyAuthorization({ ...unsigned, signature }, key, 3),
+  ).resolves.toEqual(unsigned);
+  await expect(
+    verifyAuthorization({ ...unsigned, signature }, key, 4),
+  ).rejects.toThrow();
+  await expect(
+    verifyAuthorization({ ...unsigned, expires_at: -1, signature }, key, 3),
+  ).rejects.toThrow();
+  await expect(
+    verifyAuthorization({ ...unsigned, version: 4, signature }, key, 3),
+  ).rejects.toThrow();
+});

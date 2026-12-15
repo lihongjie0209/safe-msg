@@ -1396,4 +1396,91 @@ describe("secure relay", () => {
       ),
     );
   });
+  it("accepts Owner-signed permanent device grants and still enforces revocation", async () => {
+    const owner = await identity("permanent-owner"),
+      candidate = await identity("permanent-device");
+    expect((await bootstrap(owner)).status).toBe(201);
+    const pending = await pendingPair(owner, candidate);
+    const { signature: ignored, ...unsigned } = pending.authorization;
+    const forever = { ...unsigned, expires_at: 0 };
+    const authorization = { ...forever, signature: await owner.sign(forever) };
+    expect(
+      (
+        await relayFetch(
+          await signed(
+            owner,
+            `/v1/pairings/${pending.pair.id}/approve`,
+            "POST",
+            { authorization },
+          ),
+        )
+      ).status,
+    ).toBe(200);
+    expect((await pending.complete(authorization)).status).toBe(200);
+    expect(
+      (await relayFetch(await signed(candidate, "/v1/devices"))).status,
+    ).toBe(200);
+    const record = {
+      action: "revoke",
+      workspace_id: "primary",
+      device_id: candidate.device.id,
+      version: 3,
+    };
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, `/v1/devices/${candidate.device.id}`, "DELETE", {
+            signature: await owner.sign(record),
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (await relayFetch(await signed(candidate, "/v1/devices"))).status,
+    ).toBe(401);
+  });
+  it("renews existing finite grants to permanent only with a fresh Owner signature", async () => {
+    const owner = await identity("renew-owner"),
+      candidate = await identity("renew-device");
+    expect((await bootstrap(owner)).status).toBe(201);
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, "/v1/channels", "POST", {
+            id: "sms",
+            name: "SMS",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const pending = await pendingPair(owner, candidate);
+    expect((await pending.approve()).status).toBe(200);
+    expect((await pending.complete()).status).toBe(200);
+    const { signature, ...old } = pending.authorization;
+    const unsigned = { ...old, version: 3, expires_at: 0 };
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, "/v1/channels/sms/permissions", "PUT", {
+            authorization: { ...unsigned, signature },
+          }),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await relayFetch(
+          await signed(owner, "/v1/channels/sms/permissions", "PUT", {
+            authorization: {
+              ...unsigned,
+              signature: await owner.sign(unsigned),
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (await relayFetch(await signed(candidate, "/v1/devices"))).status,
+    ).toBe(200);
+  });
 });

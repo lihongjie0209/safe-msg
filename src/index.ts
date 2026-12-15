@@ -227,7 +227,8 @@ export class Workspace extends DurableObject<Env> {
     if (d.id === this.ws().owner_id) return;
     if (
       !d.authorization ||
-      d.authorization.expires_at <= now() ||
+      (d.authorization.expires_at !== 0 &&
+        d.authorization.expires_at <= now()) ||
       !d.authorization.permissions.includes(permission)
     )
       fail(403, "FORBIDDEN");
@@ -731,8 +732,8 @@ export class Workspace extends DurableObject<Env> {
         a.signing_key !== pair.device.signing_key ||
         a.encryption_key !== pair.device.encryption_key ||
         a.key_id !== pair.device.key_id ||
-        a.expires_at <= now() ||
-        a.expires_at > now() + 86400 * 7
+        (a.expires_at !== 0 &&
+          (a.expires_at <= now() || a.expires_at > now() + 86400 * 7))
       )
         fail(422, "AUTHORIZATION_INVALID");
       if (
@@ -865,8 +866,8 @@ export class Workspace extends DurableObject<Env> {
           a.signing_key !== target.signing_key ||
           a.encryption_key !== target.encryption_key ||
           a.key_id !== target.key_id ||
-          a.expires_at <= now() ||
-          a.expires_at > now() + 604800
+          (a.expires_at !== 0 &&
+            (a.expires_at <= now() || a.expires_at > now() + 604800))
         )
           fail(422, "AUTHORIZATION_INVALID");
         if (

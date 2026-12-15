@@ -91,3 +91,8 @@ created 必须在服务端当前时间 ±30 秒以内；expires 不早于当前�
 连接通过 `acceptWebSocket` 和 Attachment 保存身份及通道，无后台保活循环。每次推送重新检查 ACTIVE 和当前通道权限，休眠恢复后同样检查。协议是服务端单向推送；客户端数据帧会收到 server.error 并关闭连接，不支持数据帧内鉴权或发布消息。业务无需应用层高频心跳。
 
 事件 JSON 为 `{type,...元数据}`：message.available / message.expired（message_id、channel_id）；device.revoked（device_id，随后关闭）；channel.updated（channel_id）；authorization.updated（authorization_version）；server.error（code）。无业务明文、完整密文或密钥封装。事件可能重复或错过，连接恢复后必须 HTTPS 补拉未 ACK 消息，不能依赖通知作为可靠存储。
+
+
+### 永久设备授权
+
+Owner 签名的设备授权 `expires_at = 0` 表示无自动到期；仍检查签名、固定 Owner、版本、设备密钥、权限、规则摘要以及撤销/停用状态。有限授权默认七天且继续保留原上限。此约定仅适用于设备授权，不适用于短信、请求签名、配对票据或绑定二维码；绑定二维码最长仍为 120 秒。升级所有客户端后才可签发永久授权，旧客户端会拒绝该授权。更新授权保留原设备密钥和转发规则，不自动重置绑定。

@@ -229,7 +229,10 @@ export async function verifyAuthorization(
   const { signature, ...unsigned } = authorization;
   if (
     authorization.version < minimumVersion ||
-    authorization.expires_at <= Math.floor(Date.now() / 1000) ||
+    !Number.isSafeInteger(authorization.expires_at) ||
+    authorization.expires_at < 0 ||
+    (authorization.expires_at !== 0 &&
+      authorization.expires_at <= Math.floor(Date.now() / 1000)) ||
     !(await verify(trustedOwnerKey, signature, canonicalize(unsigned)))
   )
     throw Error("Authorization invalid");
